@@ -28,6 +28,8 @@ class VpnNotifications(private val ctx: Context) {
         val onTileA: Int,
         val tileB: Int,
         val onTileB: Int,
+        val chipAccent: Int = NotifChipText.safeColor(accent, deep),
+        val chipError: Int = NotifChipText.safeColor(error, deep),
     )
 
     private var colorsKey: Any? = null
@@ -139,33 +141,36 @@ class VpnNotifications(private val ctx: Context) {
         val disconnect = stop ?: stopTunnel()
         val title = BidiText.auto(server.ifBlank { ctx.getString(R.string.app_name) })
         val colors = colors()
+        val promoteLive = livePromotion && !bentoCard
+        val notifColor = if (promoteLive) colors.chipAccent else colors.accent
         val b = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_zed)
             .setContentTitle(title)
-            .setColor(colors.accent)
+            .setColor(notifColor)
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openApp())
 
-            .setRequestPromotedOngoing(livePromotion && !bentoCard)
+            .setRequestPromotedOngoing(promoteLive)
 
         return when (phase) {
             is Phase.Connecting -> b.applyConnecting(phase.stage, protocolLabel, colors, disconnect).build()
             Phase.Connected -> if (bentoCard) {
                 b.applyBentoCard(
-                    protocolLabel, downBps, upBps, totalDown, totalUp, connectedAt, title.toString(), colors,
+                    protocolLabel, downBps, upBps, totalDown, totalUp, connectedAt, title, colors,
                     showSpeed, disconnect,
                 ).build()
             } else {
                 b.applyConnected(
-                    protocolLabel, downBps, upBps, totalDown, totalUp, connectedAt, showSpeed, chip,
+                    protocolLabel, downBps, upBps, totalDown, totalUp, connectedAt, showSpeed, promoteLive, chip,
                     title, disconnect,
                 ).build()
             }
-            is Phase.Failed -> b.applyFailed(phase, colors, disconnect).build()
+            is Phase.Failed -> b.applyFailed(phase, colors, promoteLive, disconnect).build()
         }
     }
 
@@ -194,10 +199,15 @@ class VpnNotifications(private val ctx: Context) {
             .setProgressStartIcon(IconCompat.createWithResource(ctx, R.drawable.ic_home))
             .setProgressEndIcon(IconCompat.createWithResource(ctx, R.drawable.ic_public))
 
+        val chipLabel = if (progress > 0) {
+            "$progress%"
+        } else {
+            NotifChipText.clamp(ctx.getString(R.string.notif_chip_connecting), "Wait…")
+        }
         return setContentText(stageText)
             .setStyle(style)
 
-            .setShortCriticalText(ctx.getString(R.string.notif_chip_connecting))
+            .setShortCriticalText(chipLabel)
             .setSubText(protocolLabel.takeIf { it.isNotBlank() }?.let(BidiText::ltr))
             .setShowWhen(false)
             .addAction(R.drawable.ic_close, ctx.getString(R.string.action_cancel), disconnect)
@@ -211,6 +221,7 @@ class VpnNotifications(private val ctx: Context) {
         totalUp: Long,
         connectedAt: Long,
         showSpeed: Boolean,
+        promoteLive: Boolean,
         chip: NotifChip,
         configName: String,
         disconnect: PendingIntent,
@@ -218,7 +229,7 @@ class VpnNotifications(private val ctx: Context) {
         val (dl, dlU) = formatRate(downBps).let { (n, u) -> n.latin() to u }
         val (ul, ulU) = formatRate(upBps).let { (n, u) -> n.latin() to u }
 
-        setShortCriticalText(chipText(chip, showSpeed, "$dl$dlU", totalDown + totalUp, connectedAt, configName))
+        setShortCriticalText(chipText(chip, showSpeed, downBps, totalDown + totalUp, connectedAt, configName))
             .setSubText(protocolLabel.takeIf { it.isNotBlank() }?.let(BidiText::ltr))
             .addAction(R.drawable.ic_close, ctx.getString(R.string.action_disconnect), disconnect)
         if (!showSpeed) {
@@ -233,11 +244,15 @@ class VpnNotifications(private val ctx: Context) {
             BidiText.ltr(formatBytes(totalDown).latin()),
             BidiText.ltr(formatBytes(totalUp).latin()),
         )
+        // On Xiaomi HyperOS, a live chronometer/when field competes with shortCriticalText inside
+        // the narrow capsule beside the punch-hole camera. Keep it off when promoted on HyperOS.
+        val suppressCapsuleTimer = promoteLive && (chip == NotifChip.Duration || IS_HYPER_OS)
+        val useChrono = connectedAt > 0 && !suppressCapsuleTimer
         return setContentText(speeds)
             .setStyle(NotificationCompat.BigTextStyle().bigText("$speeds\n$totals"))
-            .setShowWhen(connectedAt > 0)
+            .setShowWhen(connectedAt > 0 && !(promoteLive && IS_HYPER_OS))
             .setWhen(connectedAt.takeIf { it > 0 } ?: System.currentTimeMillis())
-            .setUsesChronometer(connectedAt > 0)
+            .setUsesChronometer(useChrono)
     }
 
     private fun NotificationCompat.Builder.applyBentoCard(
@@ -297,47 +312,32 @@ class VpnNotifications(private val ctx: Context) {
     private fun chipText(
         chip: NotifChip,
         showSpeed: Boolean,
-        downRate: String,
+        downBps: Long,
         totalBytes: Long,
         connectedAt: Long,
         configName: String,
     ): String = when {
-        chip == NotifChip.ConfigName -> BidiText.auto(shorten(configName)).toString()
-        !showSpeed || chip == NotifChip.None -> ctx.getString(R.string.notif_chip_on)
-        chip == NotifChip.Speed -> BidiText.ltr("↓ $downRate").toString()
-        chip == NotifChip.Duration -> BidiText.ltr(elapsedShort(connectedAt)).toString()
-        else -> BidiText.ltr(formatBytes(totalBytes).latin()).toString()
-    }
-
-    private fun shorten(name: String): String {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return ctx.getString(R.string.app_name)
-        return if (trimmed.length <= CHIP_MAX_CHARS) trimmed
-        else trimmed.take(CHIP_MAX_CHARS - 1).trimEnd() + "…"
-    }
-
-    private fun elapsedShort(connectedAt: Long): String {
-        if (connectedAt <= 0) return "0s"
-        val seconds = ((System.currentTimeMillis() - connectedAt) / 1000).coerceAtLeast(0)
-        return when {
-            seconds < 60 -> "${seconds}s"
-            seconds < 3600 -> "${seconds / 60}m"
-            else -> "${seconds / 3600}h"
-        }
+        chip == NotifChip.ConfigName -> NotifChipText.compactName(configName, ctx.getString(R.string.app_name))
+        !showSpeed || chip == NotifChip.None -> NotifChipText.clamp(ctx.getString(R.string.notif_chip_on), "On")
+        chip == NotifChip.Speed -> NotifChipText.compactSpeed(downBps)
+        chip == NotifChip.Duration -> NotifChipText.compactElapsed(connectedAt, System.currentTimeMillis())
+        else -> NotifChipText.compactSize(totalBytes)
     }
 
     private fun NotificationCompat.Builder.applyFailed(
         phase: Phase.Failed,
         colors: Colors,
+        promoteLive: Boolean,
         disconnect: PendingIntent,
     ): NotificationCompat.Builder {
         val reason = BidiText.auto(phase.reason)
+        val errorColor = if (promoteLive) colors.chipError else colors.error
         val b = setContentTitle(ctx.getString(R.string.notif_title_disconnected))
             .setContentText(reason)
             .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
-            .setShortCriticalText(ctx.getString(R.string.notif_chip_off))
+            .setShortCriticalText(NotifChipText.clamp(ctx.getString(R.string.notif_chip_off), "Off"))
             .setShowWhen(false)
-            .setColor(colors.error)
+            .setColor(errorColor)
         if (phase.retryable) {
             b.addAction(R.drawable.ic_sync, ctx.getString(R.string.action_retry), reconnect())
         }
@@ -374,13 +374,23 @@ class VpnNotifications(private val ctx: Context) {
     }
 
     companion object {
-        private const val CHIP_MAX_CHARS = 10
-
         const val CHANNEL_ID = "zed_vpn"
         const val NOTIFICATION_ID = 1
         const val IKEV2_NOTIFICATION_ID = 2
 
         const val ACTION_CONNECT = "dev.cluvex.zedsecure.action.CONNECT"
+
+        private val IS_HYPER_OS: Boolean by lazy {
+            val mfr = Build.MANUFACTURER.orEmpty().lowercase(java.util.Locale.ROOT)
+            if (mfr in setOf("xiaomi", "redmi", "poco")) return@lazy true
+            runCatching {
+                val cls = Class.forName("android.os.SystemProperties")
+                val get = cls.getMethod("get", String::class.java)
+                val hyper = get.invoke(null, "ro.mi.os.version.name") as? String
+                val miui = get.invoke(null, "ro.miui.ui.version.name") as? String
+                return@runCatching !hyper.isNullOrBlank() || !miui.isNullOrBlank()
+            }.getOrDefault(false)
+        }
 
         private const val REQ_OPEN = 0
         private const val REQ_STOP = 1
